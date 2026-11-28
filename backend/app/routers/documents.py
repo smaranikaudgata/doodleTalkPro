@@ -13,6 +13,7 @@ from app import schemas
 from app import auth
 from app.utils.constants import DocumentStatus
 from app.utils.document_parser import extract_text
+from app.utils.rag import chunk_text, generate_embeddings
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
@@ -59,25 +60,54 @@ async def _cleanup_file_with_retry(file_path: str, retries: int = 3, delay: floa
 # Offloads CPU-heavy text extraction to a worker thread, updates PostgreSQL, and guarantees ephemeral file cleanup
 async def _process_document_background(document_id: int, file_path: str):
     final_status = DocumentStatus.failed
-
+    chunk_records = []
     try:
         raw_text = await asyncio.to_thread(extract_text, file_path)
 
         if raw_text.strip():
-            final_status = DocumentStatus.completed
+            chunks = chunk_text(raw_text)
+
+            if chunks:
+                embeddings = await generate_embeddings(
+                    chunks, task_type="RETRIEVAL_DOCUMENT"
+                )
+
+                chunk_records = [
+                    models.DocumentChunk(
+                        doc_id=document_id,
+                        text_content=chunk,
+                        embedding=vector,
+                    )
+                    for chunk, vector in zip(chunks, embeddings, strict=True)
+                ]
+                final_status = DocumentStatus.completed
 
     except Exception as e:
         print(f"Background Processing Error for doc {document_id}: {e}")
+        chunk_records = []
 
     finally:
-        # Update PostgreSQL once
+        # Update PostgreSQL once (atomic transaction)
         async for db in get_async_db():
-            await db.execute(
-                update(models.Document)
-                .where(models.Document.id == document_id)
-                .values(status=final_status)
-            )
-            await db.commit()
+            try:
+                if chunk_records:
+                    db.add_all(chunk_records)
+
+                await db.execute(
+                    update(models.Document)
+                    .where(models.Document.id == document_id)
+                    .values(status=final_status)
+                )
+                await db.commit()
+            except Exception as db_err:
+                await db.rollback()
+                print(f"DB Commit Error for doc {document_id}: {db_err}")
+                await db.execute(
+                    update(models.Document)
+                    .where(models.Document.id == document_id)
+                    .values(status=DocumentStatus.failed)
+                )
+                await db.commit()
             break
             
         # Cleanup
@@ -93,10 +123,11 @@ async def upload_document(
     current_user: models.User = Depends(auth.get_current_user)
 ):
     content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > MAX_FILE_SIZE:
+    # Allow a 100 KB buffer for multipart/form-data headers; exact 10 MB file size is enforced during streaming
+    if content_length and content_length.isdigit() and int(content_length) > MAX_FILE_SIZE + 1024 * 100:
         raise HTTPException(
             status_code=413, 
-            detail=f"File is too large. Maximum allowed size is {MAX_FILE_SIZE / (1024 * 1024)} MB."
+            detail=f"File is too large. Maximum allowed size is {MAX_FILE_SIZE // (1024 * 1024)} MB."
         )
     
     if not file.filename:

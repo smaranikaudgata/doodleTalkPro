@@ -13,6 +13,7 @@ class Settings(BaseSettings):
         extra="ignore" # Prevents crashes from DB variables in the same .env
     )
     secret_key: SecretStr
+    gemini_api_key: SecretStr
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
 
